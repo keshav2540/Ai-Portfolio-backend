@@ -29,10 +29,6 @@ services:
         value: ai_portfolio
       - key: gemini_api_key
         sync: false
-      - key: Qdrant_url
-        sync: false
-      - key: Qdrant_api_key
-        sync: false
       - key: MONGO_URI
         sync: false
       - key: INGEST_ADMIN_KEY

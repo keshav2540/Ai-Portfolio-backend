@@ -21,5 +21,4 @@ logs/
 
 # Local databases & fallback data
 portfolio.db
-qdrant_db/
 resume.txt

@@ -1,119 +1,87 @@
-import atexit
+import math
 import os
-import re
-import sys
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
-from qdrant_client import QdrantClient
-from qdrant_client.models import VectorParams, Distance, PointStruct
+from pymongo import ASCENDING
 import embeddings as embedding
+import store
 
 load_dotenv()
 
 COLLECTION_NAME = "resume_knowledge"
-LOCAL_QDRANT_DIR = os.path.join(os.path.dirname(__file__), "qdrant_db")
-
-_client: Optional[QdrantClient] = None
-
-
-def get_qdrant_client() -> QdrantClient:
-    """Returns an active QdrantClient, trying Cloud first and falling back to embedded local storage."""
-    global _client
-    if _client is not None:
-        return _client
-
-    url = os.getenv("Qdrant_url")
-    key = os.getenv("Qdrant_api_key")
-    is_cloud = bool(os.getenv("VERCEL") or os.getenv("RENDER"))
-
-    if is_cloud:
-        if not url or not key:
-            raise RuntimeError(
-                "Running in cloud environment (Vercel/Render), but Qdrant_url or Qdrant_api_key is missing. "
-                "Local embedded Qdrant cannot be used in ephemeral cloud instances. Please configure Qdrant_url and Qdrant_api_key in the dashboard."
-            )
-        try:
-            client = QdrantClient(
-                url=url,
-                api_key=key,
-                timeout=5.0,
-                check_compatibility=False,
-            )
-            # Test ping
-            client.get_collections()
-            print("[Qdrant] Connected to Qdrant Cloud cluster.")
-            _client = client
-            return _client
-        except Exception as e:
-            raise RuntimeError(
-                f"Running in cloud environment, but failed to connect to Qdrant Cloud: {e}. "
-                "Local embedded Qdrant fallback is disabled on cloud deployments."
-            ) from e
-
-    if url and key:
-        try:
-            client = QdrantClient(
-                url=url,
-                api_key=key,
-                timeout=5.0,
-                check_compatibility=False,
-            )
-            # Test ping
-            client.get_collections()
-            print("[Qdrant] Connected to Qdrant Cloud cluster.")
-            _client = client
-            return _client
-        except Exception as e:
-            print(f"[Qdrant Cloud notice] Cloud endpoint not reachable ({e}). Switching to local embedded vector storage.")
-
-    os.makedirs(LOCAL_QDRANT_DIR, exist_ok=True)
-    _client = QdrantClient(path=LOCAL_QDRANT_DIR)
-    print(f"[Qdrant] Running local embedded vector database at {LOCAL_QDRANT_DIR}.")
-    return _client
-
-
-def close_client():
-    global _client
-    if _client is not None:
-        try:
-            _client.close()
-        except Exception:
-            pass
-        _client = None
-
-
-atexit.register(close_client)
-
 
 _has_indexed_cache: Optional[bool] = None
+_chunks_cache: Optional[List[Dict[str, Any]]] = None
+
+
+def _get_collection():
+    """Returns the MongoDB collection storing resume chunks and embeddings."""
+    if store.resume_chunks is not None:
+        return store.resume_chunks
+    if store._db is not None:
+        return store._db[COLLECTION_NAME]
+    return None
+
+
+def _cosine_similarity(a: List[float], b: List[float]) -> float:
+    """Computes cosine similarity between two equal-length vectors."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        norm_a += x * x
+        norm_b += y * y
+    denom = math.sqrt(norm_a) * math.sqrt(norm_b)
+    return (dot / denom) if denom > 0.0 else 0.0
+
+
+def _load_chunks(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """Loads indexed resume chunks from MongoDB (with in-memory caching)."""
+    global _chunks_cache, _has_indexed_cache
+    if os.getenv("TESTING"):
+        return []
+
+    if _chunks_cache is not None and not force_refresh:
+        return _chunks_cache
+
+    col = _get_collection()
+    if col is None:
+        return []
+
+    try:
+        docs = list(col.find({}, {"_id": 0}).sort("order_id", ASCENDING))
+        if docs:
+            _chunks_cache = docs
+            _has_indexed_cache = True
+        else:
+            _has_indexed_cache = False
+        return docs
+    except Exception as e:
+        print(f"[MongoDB RAG notice] Could not load resume chunks: {e}")
+        return []
 
 
 def init_collection(force_recreate: bool = False):
-    """Ensures the resume_knowledge collection exists with proper vector params."""
-    global _has_indexed_cache
-    client = get_qdrant_client()
-    collections = [c.name for c in client.get_collections().collections]
+    """Ensures the MongoDB resume collection exists and optionally clears old chunks."""
+    global _has_indexed_cache, _chunks_cache
+    col = _get_collection()
+    if col is None:
+        raise RuntimeError(
+            "MongoDB is not configured or reachable. Check MONGO_URI in environment."
+        )
 
-    if COLLECTION_NAME in collections:
-        if force_recreate:
-            client.delete_collection(COLLECTION_NAME)
-            _has_indexed_cache = False
-        else:
-            return
-
-    client.create_collection(
-        collection_name=COLLECTION_NAME,
-        vectors_config=VectorParams(
-            size=embedding.EMBEDDING_DIM,
-            distance=Distance.COSINE,
-        ),
-    )
-    _has_indexed_cache = False
-    print(f"[Qdrant] Created collection '{COLLECTION_NAME}'.")
+    col.create_index([("order_id", ASCENDING)])
+    if force_recreate:
+        col.delete_many({})
+        _has_indexed_cache = False
+        _chunks_cache = None
 
 
 def has_indexed_data() -> bool:
-    """Checks whether the vector database already contains indexed resume data (cached in memory)."""
+    """Checks whether MongoDB already contains indexed resume chunks."""
     if os.getenv("TESTING"):
         return False
 
@@ -121,15 +89,15 @@ def has_indexed_data() -> bool:
     if _has_indexed_cache is not None:
         return _has_indexed_cache
 
+    col = _get_collection()
+    if col is None:
+        return False
+
     try:
-        client = get_qdrant_client()
-        collections = [c.name for c in client.get_collections().collections]
-        if COLLECTION_NAME not in collections:
-            _has_indexed_cache = False
-            return False
-        info = client.get_collection(COLLECTION_NAME)
-        _has_indexed_cache = (info.points_count or 0) > 0
-        return _has_indexed_cache
+        has_docs = col.count_documents({}, limit=1) > 0
+        if has_docs:
+            _has_indexed_cache = True
+        return has_docs
     except Exception:
         return False
 
@@ -254,7 +222,7 @@ def chunk_resume(text: str) -> List[Dict[str, Any]]:
             })
             order_idx += 1
 
-    # 6. Add remaining sections (Interests, Experience, etc.)
+    # 6. Add remaining sections (Interests, Experience, Training, More Projects, etc.)
     for sec_name, sec_lines in section_map.items():
         if sec_name not in ["OVERVIEW", "SUMMARY", "EDUCATION", "TECHNICAL SKILLS", "PROJECTS"]:
             chunks.append({
@@ -269,83 +237,81 @@ def chunk_resume(text: str) -> List[Dict[str, Any]]:
 
 def ingest_resume_text(raw_text: str) -> int:
     """
-    Takes raw resume text, chunks it, generates embeddings, and populates Qdrant.
-    Returns the count of points indexed.
+    Takes raw resume text, chunks it, generates Gemini embeddings, and stores them in MongoDB.
+    Returns the count of chunks indexed.
     """
-    init_collection(force_recreate=True)
+    global _has_indexed_cache, _chunks_cache
     chunks = chunk_resume(raw_text)
 
     if not chunks:
         raise ValueError("Could not extract any chunks from resume text.")
 
-    client = get_qdrant_client()
-    points = []
-
-    print(f"[RAG] Generating embeddings for {len(chunks)} resume chunks...")
-    for item in chunks:
-        vec = embedding.get_embedding(item["content"])
-        points.append(
-            PointStruct(
-                id=item["id"],
-                vector=vec,
-                payload={
-                    "order_id": item["id"],
-                    "section": item["section"],
-                    "content": item["content"],
-                },
-            )
+    col = _get_collection()
+    if col is None:
+        raise RuntimeError(
+            "MongoDB is not configured or reachable. Check MONGO_URI in environment."
         )
 
-    client.upsert(collection_name=COLLECTION_NAME, points=points)
-    global _has_indexed_cache
+    print(f"[RAG] Generating embeddings for {len(chunks)} resume chunks...")
+    docs = []
+    for item in chunks:
+        vec = embedding.get_embedding(item["content"])
+        docs.append({
+            "order_id": item["id"],
+            "section": item["section"],
+            "content": item["content"],
+            "vector": vec,
+        })
+
+    col.create_index([("order_id", ASCENDING)])
+    col.delete_many({})
+    col.insert_many(docs)
+
+    _chunks_cache = [
+        {k: v for k, v in d.items() if k != "_id"} for d in docs
+    ]
     _has_indexed_cache = True
-    print(f"[RAG] Successfully stored {len(points)} knowledge points in Qdrant vector database.")
-    return len(points)
+    print(f"[RAG] Successfully stored {len(docs)} knowledge chunks in MongoDB.")
+    return len(docs)
 
 
 def query_relevant_chunks(query: str, top_k: int = 5) -> List[str]:
-    """Queries Qdrant for the most relevant resume chunks for a given query."""
+    """Computes cosine similarity against MongoDB-stored embeddings and returns top_k chunks."""
     if not has_indexed_data():
         return []
 
-    client = get_qdrant_client()
+    docs = _load_chunks()
+    if not docs:
+        return []
+
     query_vector = embedding.get_embedding(query)
+    scored = []
+    for doc in docs:
+        content = doc.get("content", "")
+        vec = doc.get("vector") or []
+        if content:
+            score = _cosine_similarity(query_vector, vec)
+            scored.append((score, doc.get("order_id", 0), content))
 
-    search_result = client.query_points(
-        collection_name=COLLECTION_NAME,
-        query=query_vector,
-        limit=top_k,
-    )
-
-    return [p.payload["content"] for p in search_result.points if p.payload and "content" in p.payload]
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [content for _, _, content in scored[:top_k]]
 
 
 def get_all_indexed_resume() -> str:
     """
-    Reconstructs the full resume context from the vector database.
+    Reconstructs the full resume context from MongoDB.
     Allows the application to work completely independently of resume.txt.
     """
     if not has_indexed_data():
         return ""
 
-    client = get_qdrant_client()
-    records, _ = client.scroll(
-        collection_name=COLLECTION_NAME,
-        limit=100,
-        with_payload=True,
-    )
-
-    sorted_records = sorted(
-        records, key=lambda r: (r.payload or {}).get("order_id", 0)
-    )
-
+    docs = _load_chunks()
     unique_contents = []
     seen = set()
-    for r in sorted_records:
-        content = (r.payload or {}).get("content", "")
+    for doc in docs:
+        content = doc.get("content", "")
         if content and content not in seen:
             seen.add(content)
             unique_contents.append(content)
 
     return "\n\n".join(unique_contents)
-

@@ -4,17 +4,11 @@ Embeddings Module (Sole remaining Google API dependency)
 IMPORTANT NOTE:
 Groq does NOT provide an embeddings API.
 This module uses Google's Gemini Embedding REST API (models/gemini-embedding-001)
-to generate 768-dimensional vector embeddings for Qdrant Cloud similarity search.
+to generate 768-dimensional vector embeddings for MongoDB cosine similarity search.
 
 Why this Google dependency is kept:
-Your Qdrant Cloud collection ("resume_knowledge") is already indexed with 768-dimensional
-Gemini vectors. Changing this embedding model would invalidate the existing index and
-require complete re-indexing.
-
-Local Alternative Suggestion:
-- fastembed (BAAI/bge-small-en-v1.5) or sentence-transformers (all-MiniLM-L6-v2)
-- Tradeoff: Completely free & runs locally without API keys, but outputs 384 dimensions,
-  so Qdrant collection must be re-created and resume re-indexed via ingest.py.
+Your MongoDB collection ("resume_knowledge") stores 768-dimensional Gemini vectors.
+Changing this embedding model requires re-indexing via ingest.py.
 """
 import logging
 import os
@@ -41,7 +35,7 @@ def get_embedding(text: str) -> List[float]:
     key = os.getenv("GEMINI_API_KEY") or os.getenv("gemini_api_key") or ""
     key = key.strip()
     if not key:
-        raise ValueError("GEMINI_API_KEY (or gemini_api_key) is required for Qdrant vector embeddings.")
+        raise ValueError("GEMINI_API_KEY (or gemini_api_key) is required for vector embeddings.")
 
     model_name = EMBEDDING_MODEL if not EMBEDDING_MODEL.startswith("models/") else EMBEDDING_MODEL.replace("models/", "")
     url = f"{BASE_URL}/models/{model_name}:embedContent"

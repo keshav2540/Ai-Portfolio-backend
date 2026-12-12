@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 One-Time Ingestion Script:
-Reads resume.txt, generates vector embeddings using Gemini, and stores the knowledge in Qdrant.
-After running this script once, your resume data is permanently stored in the vector DB,
+Reads resume.txt, generates vector embeddings using Gemini, and stores the knowledge in MongoDB.
+After running this script once, your resume data is permanently stored in MongoDB,
 and resume.txt can be safely deleted.
 """
 import os
@@ -22,7 +22,7 @@ def run_ingestion(resume_path: str = DEFAULT_RESUME):
         sys.exit(1)
 
     print(f"==================================================")
-    print(f"  Ingesting Resume into Qdrant Vector Database")
+    print(f"  Ingesting Resume into MongoDB Vector Store")
     print(f"==================================================")
     print(f"Reading from: {resume_path}")
 
@@ -34,7 +34,7 @@ def run_ingestion(resume_path: str = DEFAULT_RESUME):
 
     count = rag.ingest_resume_text(text)
 
-    print(f"\n[Success] Ingested {count} semantic chunks into Qdrant vector database.")
+    print(f"\n[Success] Ingested {count} semantic chunks into MongoDB vector store.")
 
     # Verification test query
     test_query = "What projects has Keshav built?"

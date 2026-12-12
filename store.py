@@ -16,6 +16,7 @@ _client = None
 _db = None
 messages = None
 matches = None
+resume_chunks = None
 
 mongo_uri = os.getenv("MONGO_URI")
 db_name = os.getenv("DB_NAME") or "ai_portfolio"
@@ -40,20 +41,24 @@ else:
         _db = _client[db_name]
         messages = _db["messages"]
         matches = _db["matches"]
+        resume_chunks = _db["resume_knowledge"]
     except Exception as e:
         print(f"[Store notice] MongoDB connection init delayed or using local memory: {e}")
 
 
 def init():
-    global messages, matches
+    global messages, matches, resume_chunks
     try:
         if messages is not None and matches is not None:
             messages.create_index([("sid", ASCENDING), ("ts", ASCENDING)])
             matches.create_index([("sid", ASCENDING), ("ts", DESCENDING)])
+        if resume_chunks is not None:
+            resume_chunks.create_index([("order_id", ASCENDING)])
     except Exception as e:
         print(f"[Store notice] Could not create Mongo indexes ({e}), proceeding with memory fallback.")
         messages = None
         matches = None
+        resume_chunks = None
 
 
 def add_exchange(sid, user_text, bot_text):
